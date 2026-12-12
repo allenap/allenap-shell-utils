@@ -7,15 +7,22 @@
 //!
 //! This looks at the executable memory mappings of each process – its main
 //! executable and the shared libraries it has loaded – and reports processes
-//! for which any of those files no longer exists on disk.
+//! for which any of those files has been deleted or replaced.
 //!
 //! Mappings of deleted files that are not the result of upgrades – shared
 //! memory, JIT code, and libraries unpacked into temporary directories – are
 //! ignored by path prefix.
+//!
+//! Not detected: files rewritten in place (same inode), and upgrades that leave
+//! the old version on disk at its old path, e.g. Homebrew before `brew cleanup`
+//! or Nix before garbage collection.
 
-// spell-checker: ignore cgroup memfd SYSV pidinfo listallpids nlink MAXCOMLEN
+// spell-checker: ignore cgroup memfd SYSV pidinfo listallpids nlink vnode
 
-use std::path;
+use std::{
+    io::{self, Write},
+    path,
+};
 
 #[derive(Debug)]
 pub struct StaleProcess {
@@ -23,26 +30,74 @@ pub struct StaleProcess {
     pub command: String,
     /// The systemd unit, on Linux, if there is one.
     pub unit: Option<String>,
-    /// Files that are mapped executable but which have been deleted.
+    /// Files that are mapped executable but which have been deleted or
+    /// replaced. Never empty.
     pub files: Vec<path::PathBuf>,
 }
 
 #[derive(Debug, Default)]
 pub struct Scan {
     pub stale: Vec<StaleProcess>,
-    /// Processes that could not be inspected, typically for lack of privilege.
+    /// Processes that could not be inspected for lack of permission.
     pub inaccessible: usize,
 }
 
+impl Scan {
+    /// Write the stale processes as text or as JSON, one object per line. Text
+    /// output escapes control characters, and JSON output replaces non-UTF-8
+    /// bytes in paths, so neither is a perfectly faithful representation.
+    pub fn write(&self, out: &mut impl Write, verbose: bool, json: bool) -> io::Result<()> {
+        for process in &self.stale {
+            if json {
+                serde_json::to_writer(&mut *out, &process.to_json())?;
+                writeln!(out)?;
+            } else {
+                write!(out, "{} {}", process.pid, escape(&process.command))?;
+                if let Some(unit) = &process.unit {
+                    write!(out, " ({})", escape(unit))?;
+                }
+                if verbose {
+                    writeln!(out)?;
+                    for file in &process.files {
+                        writeln!(out, "    {}", escape(&file.to_string_lossy()))?;
+                    }
+                } else {
+                    let (first, rest) = process.files.split_first().expect("no stale files");
+                    write!(out, ": {}", escape(&first.to_string_lossy()))?;
+                    match rest.len() {
+                        0 => writeln!(out)?,
+                        n => writeln!(out, " (+{n} more)")?,
+                    }
+                }
+            }
+        }
+        out.flush()
+    }
+}
+
 impl StaleProcess {
-    pub fn to_json(&self) -> serde_json::Value {
+    fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "pid": self.pid,
             "command": self.command,
             "unit": self.unit,
-            "files": self.files,
+            "files": self.files.iter().map(|file| file.to_string_lossy()).collect::<Vec<_>>(),
         })
     }
+}
+
+/// Escape control characters, e.g. newlines, so that output stays one line
+/// per record.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "linux")]
@@ -52,13 +107,13 @@ pub use linux::scan;
 pub use macos::scan;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn scan(_all_namespaces: bool) -> anyhow::Result<Scan> {
+pub fn scan(_containers: bool) -> anyhow::Result<Scan> {
     Err(anyhow::anyhow!("Not supported on this platform"))
 }
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::{ffi, fs, io, os::unix::ffi::OsStrExt, path};
+    use std::{ffi, fs, io, os::unix::ffi::OsStrExt as _, os::unix::fs::MetadataExt as _, path};
 
     use anyhow::{Context as _, Result};
 
@@ -76,12 +131,31 @@ mod linux {
 
     const DELETED: &[u8] = b" (deleted)";
 
-    /// Scan for stale processes. Unless `all_namespaces` is set, only consider
-    /// processes in the same mount namespace as this one, i.e. that see the
-    /// same filesystem. Those in containers, for example, will be ignored.
-    pub fn scan(all_namespaces: bool) -> Result<Scan> {
-        let namespace = fs::read_link("/proc/self/ns/mnt")
-            .context("Could not read mount namespace from /proc/self/ns/mnt")?;
+    /// Unit types that a process can belong to, as far as `sd_pid_get_unit` is
+    /// concerned; slices are skipped over.
+    const UNIT_SUFFIXES: &[&str] = &[
+        ".service",
+        ".scope",
+        ".socket",
+        ".mount",
+        ".swap",
+        ".device",
+        ".target",
+        ".timer",
+        ".path",
+        ".automount",
+    ];
+
+    /// Scan for stale processes. Unless `containers` is set, only consider
+    /// processes with the same root directory as this one, i.e. those that see
+    /// the same filesystem; those in containers, for example, are ignored.
+    ///
+    /// This compares root directories rather than mount namespaces because
+    /// systemd puts sandboxed services – e.g. `systemd-resolved` – into their
+    /// own mount namespaces, yet they run code from the host's filesystem.
+    pub fn scan(containers: bool) -> Result<Scan> {
+        let root = fs::metadata("/").context("Could not stat /")?;
+        let root = (root.dev(), root.ino());
         let mut scan = Scan::default();
         let mut pids: Vec<u32> = fs::read_dir("/proc")
             .context("Could not list /proc")?
@@ -90,21 +164,35 @@ mod linux {
         pids.sort_unstable();
         for pid in pids {
             let proc = path::PathBuf::from(format!("/proc/{pid}"));
+            let proc_root = proc.join("root");
             let result = (|| -> io::Result<Option<StaleProcess>> {
-                if !all_namespaces && fs::read_link(proc.join("ns/mnt"))? != namespace {
-                    return Ok(None);
+                if !containers {
+                    let meta = fs::metadata(&proc_root)?;
+                    if (meta.dev(), meta.ino()) != root {
+                        return Ok(None);
+                    }
                 }
-                let files = stale_files(&fs::read(proc.join("maps"))?);
+                let maps = fs::read(proc.join("maps"))?;
+                // Paths in `maps` are relative to the process's root.
+                let exists = |path: &path::Path, inode: u64| {
+                    let path = proc_root.join(path.strip_prefix("/").unwrap_or(path));
+                    fs::metadata(path).is_ok_and(|meta| meta.ino() == inode)
+                };
+                let files = stale_files(&maps, exists);
                 if files.is_empty() {
                     return Ok(None);
                 }
-                let command = fs::read_to_string(proc.join("comm"))?;
+                // From here on the process is known to be stale, so do not let
+                // errors cause it to be dropped.
+                let command = fs::read(proc.join("comm"))
+                    .map(|comm| String::from_utf8_lossy(comm.trim_ascii_end()).into_owned())
+                    .unwrap_or_else(|_| "?".into());
                 let unit = fs::read_to_string(proc.join("cgroup"))
                     .ok()
                     .and_then(|cgroup| unit(&cgroup));
                 Ok(Some(StaleProcess {
                     pid,
-                    command: command.trim_end().to_owned(),
+                    command,
                     unit,
                     files,
                 }))
@@ -113,8 +201,8 @@ mod linux {
                 Ok(Some(process)) => scan.stale.push(process),
                 Ok(None) => {}
                 Err(err) if err.kind() == io::ErrorKind::PermissionDenied => scan.inaccessible += 1,
-                // Process went away, or is a kernel thread, or something else
-                // we can't do anything about. Skip it.
+                // Process went away, or something else we can't do anything
+                // about. Skip it.
                 Err(_) => {}
             }
         }
@@ -127,19 +215,26 @@ mod linux {
     /// ```text
     /// 7f3c1a000000-7f3c1a022000 r-xp 00028000 08:01 1234 /usr/lib/libc.so.6 (deleted)
     /// ```
-    fn stale_files(maps: &[u8]) -> Vec<path::PathBuf> {
+    ///
+    /// The kernel marks a deleted file by appending " (deleted)", but a file
+    /// could also be named that way. `exists(path, inode)` should return true
+    /// if a file exists at `path` with the given inode, in which case the
+    /// mapping is not stale.
+    fn stale_files(maps: &[u8], exists: impl Fn(&path::Path, u64) -> bool) -> Vec<path::PathBuf> {
         let mut files: Vec<path::PathBuf> = maps
             .split(|&b| b == b'\n')
             .filter_map(|line| {
                 // Fields are: address, perms, offset, dev, inode, pathname.
                 let mut fields = line.splitn(6, |&b| b == b' ');
                 let perms = fields.nth(1)?;
-                let pathname = fields.nth(3)?.trim_ascii_start();
-                let pathname = pathname.strip_suffix(DELETED)?;
+                let inode: u64 = std::str::from_utf8(fields.nth(2)?).ok()?.parse().ok()?;
+                let pathname = unescape(fields.next()?.trim_ascii_start());
+                let stripped = pathname.strip_suffix(DELETED)?;
                 (perms.get(2) == Some(&b'x')
-                    && pathname.starts_with(b"/")
-                    && !IGNORE.iter().any(|prefix| pathname.starts_with(prefix)))
-                .then(|| ffi::OsStr::from_bytes(pathname).into())
+                    && stripped.starts_with(b"/")
+                    && !IGNORE.iter().any(|prefix| stripped.starts_with(prefix))
+                    && !exists(path::Path::new(ffi::OsStr::from_bytes(&pathname)), inode))
+                .then(|| ffi::OsStr::from_bytes(stripped).into())
             })
             .collect();
         files.sort();
@@ -147,9 +242,25 @@ mod linux {
         files
     }
 
+    /// The kernel escapes newlines in `maps` pathnames as `\012`.
+    fn unescape(pathname: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(pathname.len());
+        let mut rest = pathname;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix(b"\\012") {
+                out.push(b'\n');
+                rest = after;
+            } else {
+                out.push(rest[0]);
+                rest = &rest[1..];
+            }
+        }
+        out
+    }
+
     /// Find the systemd unit from the contents of `/proc/PID/cgroup`, in the
     /// same way as `ps -o unit`, i.e. the first non-slice component of the
-    /// systemd cgroup path.
+    /// systemd cgroup path, if it's a unit name.
     fn unit(cgroup: &str) -> Option<String> {
         let path = cgroup.lines().find_map(|line| {
             line.strip_prefix("0::")
@@ -157,6 +268,11 @@ mod linux {
         })?;
         path.split('/')
             .find(|component| !component.is_empty() && !component.ends_with(".slice"))
+            .filter(|component| {
+                UNIT_SUFFIXES
+                    .iter()
+                    .any(|suffix| component.len() > suffix.len() && component.ends_with(suffix))
+            })
             .map(str::to_owned)
     }
 
@@ -164,28 +280,45 @@ mod linux {
     mod tests {
         use super::*;
 
+        const MAPS: &str = concat!(
+            "55d0c0000000-55d0c0001000 r--p 00000000 08:01 100 /usr/bin/foo (deleted)\n",
+            "55d0c0001000-55d0c0002000 r-xp 00001000 08:01 100 /usr/bin/foo (deleted)\n",
+            "7f0000000000-7f0000001000 r-xp 00000000 08:01 200                        /usr/lib/libbar.so (deleted)\n",
+            "7f0000001000-7f0000002000 r-xp 00000000 08:01 201 /usr/lib/libbaz.so\n",
+            "7f0000002000-7f0000003000 r--p 00000000 08:01 202 /usr/lib/locale (deleted)\n",
+            "7f0000003000-7f0000004000 r-xp 00000000 00:01 203 /memfd:jit (deleted)\n",
+            "7f0000004000-7f0000005000 rw-s 00000000 00:05 204 /dev/shm/thing (deleted)\n",
+            "7f0000005000-7f0000006000 r-xp 00000000 00:05 205 /tmp/jna123.so (deleted)\n",
+            "7f0000006000-7f0000007000 r-xp 00000000 08:01 206 /home/me/my prog (deleted)\n",
+            "7f0000007000-7f0000008000 r-xp 00000000 08:01 207 /opt/new\\012line (deleted)\n",
+            "7f0000008000-7f0000009000 r-xp 00000000 08:01 208 /opt/lit (deleted) (deleted)\n",
+            "7f0000009000-7f000000a000 r-xp 00000000 08:01 209 /opt/alive (deleted)\n",
+            "7ffd00000000-7ffd00001000 r-xp 00000000 00:00 0 [vdso]\n",
+            "7ffd00001000-7ffd00002000 rw-p 00000000 00:00 0\n",
+        );
+
         #[test]
         fn stale_files_finds_deleted_executable_mappings() {
-            let maps = concat!(
-                "55d0c0000000-55d0c0001000 r--p 00000000 08:01 100 /usr/bin/foo (deleted)\n",
-                "55d0c0001000-55d0c0002000 r-xp 00001000 08:01 100 /usr/bin/foo (deleted)\n",
-                "7f0000000000-7f0000001000 r-xp 00000000 08:01 200                        /usr/lib/libbar.so (deleted)\n",
-                "7f0000001000-7f0000002000 r-xp 00000000 08:01 201 /usr/lib/libbaz.so\n",
-                "7f0000002000-7f0000003000 r--p 00000000 08:01 202 /usr/lib/locale (deleted)\n",
-                "7f0000003000-7f0000004000 r-xp 00000000 00:01 203 /memfd:jit (deleted)\n",
-                "7f0000004000-7f0000005000 rw-s 00000000 00:05 204 /dev/shm/thing (deleted)\n",
-                "7f0000005000-7f0000006000 r-xp 00000000 00:05 205 /tmp/jna123.so (deleted)\n",
-                "7f0000006000-7f0000007000 r-xp 00000000 08:01 206 /home/me/my prog (deleted)\n",
-                "7ffd00000000-7ffd00001000 r-xp 00000000 00:00 0 [vdso]\n",
-                "7ffd00001000-7ffd00002000 rw-p 00000000 00:00 0\n",
-            );
+            // `/opt/alive (deleted)` is a file that really is called that.
+            let exists = |path: &path::Path, inode| path == "/opt/alive (deleted)" && inode == 209;
             assert_eq!(
-                stale_files(maps.as_bytes()),
+                stale_files(MAPS.as_bytes(), exists),
                 vec![
                     path::PathBuf::from("/home/me/my prog"),
+                    path::PathBuf::from("/opt/lit (deleted)"),
+                    path::PathBuf::from("/opt/new\nline"),
                     path::PathBuf::from("/usr/bin/foo"),
                     path::PathBuf::from("/usr/lib/libbar.so"),
                 ]
+            );
+        }
+
+        #[test]
+        fn stale_files_handles_non_utf8_paths() {
+            let maps = b"7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /opt/d\xff (deleted)\n";
+            assert_eq!(
+                stale_files(maps, |_, _| false),
+                vec![path::PathBuf::from(ffi::OsStr::from_bytes(b"/opt/d\xff"))]
             );
         }
 
@@ -199,6 +332,7 @@ mod linux {
                 unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service\n"),
                 Some("user@1000.service".into())
             );
+            assert_eq!(unit("0::/init.scope\n"), Some("init.scope".into()));
             assert_eq!(unit("0::/\n"), None);
         }
 
@@ -209,14 +343,22 @@ mod linux {
                 Some("ssh.service".into())
             );
         }
+
+        #[test]
+        fn unit_ignores_non_systemd_cgroups() {
+            assert_eq!(unit("0::/docker/0123456789abcdef\n"), None);
+            assert_eq!(unit("0::/.service\n"), None);
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{ffi, io, mem, os::unix::fs::MetadataExt as _, path};
+    use std::{
+        ffi, fs, io, mem, os::unix::ffi::OsStrExt as _, os::unix::fs::MetadataExt as _, path,
+    };
 
-    use anyhow::Result;
+    use anyhow::{Context as _, Result};
 
     use super::{Scan, StaleProcess};
 
@@ -230,13 +372,10 @@ mod macos {
         "/var/tmp/",
     ];
 
-    /// From `<sys/proc_info.h>`: like `PROC_PIDREGIONPATHINFO` but only reports
-    /// regions backed by a vnode, i.e. a file.
-    const PROC_PIDREGIONPATHINFO2: libc::c_int = 22;
-
     const VM_PROT_EXECUTE: u32 = 0x04;
 
-    /// `struct proc_regioninfo` from `<sys/proc_info.h>`.
+    /// `struct proc_regioninfo` from `<sys/proc_info.h>`. This is the only
+    /// structure not defined by the `libc` crate.
     #[repr(C)]
     struct ProcRegionInfo {
         pri_protection: u32,
@@ -262,49 +401,57 @@ mod macos {
         pri_size: u64,
     }
 
-    /// `struct vinfo_stat` from `<sys/proc_info.h>`.
-    #[repr(C)]
-    struct VInfoStat {
-        vst_dev: u32,
-        vst_mode: u16,
-        vst_nlink: u16,
-        vst_ino: u64,
-        vst_uid: libc::uid_t,
-        vst_gid: libc::gid_t,
-        vst_atime: i64,
-        vst_atimensec: i64,
-        vst_mtime: i64,
-        vst_mtimensec: i64,
-        vst_ctime: i64,
-        vst_ctimensec: i64,
-        vst_birthtime: i64,
-        vst_birthtimensec: i64,
-        vst_size: libc::off_t,
-        vst_blocks: i64,
-        vst_blksize: i32,
-        vst_flags: u32,
-        vst_gen: u32,
-        vst_rdev: u32,
-        vst_qspare: [i64; 2],
-    }
-
-    /// `struct proc_regionwithpathinfo` from `<sys/proc_info.h>`, with `struct
-    /// vnode_info_path` and `struct vnode_info` inlined.
+    /// `struct proc_regionwithpathinfo` from `<sys/proc_info.h>`.
     #[repr(C)]
     struct ProcRegionWithPathInfo {
         prp_prinfo: ProcRegionInfo,
-        vi_stat: VInfoStat,
-        vi_type: libc::c_int,
-        vi_pad: libc::c_int,
-        vi_fsid: [i32; 2],
-        vip_path: [libc::c_char; libc::PATH_MAX as usize],
+        prp_vip: libc::vnode_info_path,
     }
 
-    /// Scan for stale processes. There are no mount namespaces on macOS so
-    /// `all_namespaces` has no effect.
-    pub fn scan(_all_namespaces: bool) -> Result<Scan> {
+    // Sizes from the C compiler, i.e. `sizeof(struct proc_regioninfo)`, etc.
+    const _: () = assert!(mem::size_of::<ProcRegionInfo>() == 96);
+    const _: () = assert!(mem::size_of::<ProcRegionWithPathInfo>() == 1272);
+
+    /// A structure that `proc_pidinfo` fills for a particular flavour.
+    ///
+    /// # Safety
+    ///
+    /// `FLAVOR` must be a `proc_pidinfo` flavour that fills exactly this
+    /// structure, which must be `#[repr(C)]` and valid when zeroed.
+    unsafe trait PidInfo: Sized {
+        const FLAVOR: libc::c_int;
+    }
+
+    // SAFETY: `PROC_PIDREGIONPATHINFO2` fills `struct proc_regionwithpathinfo`.
+    // It's like `PROC_PIDREGIONPATHINFO` but only reports regions backed by a
+    // vnode, i.e. a file. It's not in the SDK's headers but it is in xnu's.
+    unsafe impl PidInfo for ProcRegionWithPathInfo {
+        const FLAVOR: libc::c_int = 22; // `PROC_PIDREGIONPATHINFO2`.
+    }
+
+    fn pidinfo<T: PidInfo>(pid: libc::pid_t, arg: u64) -> io::Result<T> {
+        let mut info = mem::MaybeUninit::<T>::zeroed();
+        let size = mem::size_of::<T>() as libc::c_int;
+        // SAFETY: `info` is writable for `size` bytes.
+        let len =
+            unsafe { libc::proc_pidinfo(pid, T::FLAVOR, arg, info.as_mut_ptr().cast(), size) };
+        if len == size {
+            // SAFETY: `PidInfo` guarantees that zeroed, or filled, is valid.
+            Ok(unsafe { info.assume_init() })
+        } else if len <= 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Err(io::Error::other(format!(
+                "proc_pidinfo: expected {size} bytes, got {len}"
+            )))
+        }
+    }
+
+    /// Scan for stale processes. There are no containers on macOS so
+    /// `containers` has no effect.
+    pub fn scan(_containers: bool) -> Result<Scan> {
         let mut scan = Scan::default();
-        for pid in pids()? {
+        for pid in pids().context("Could not list processes")? {
             match stale_files(pid) {
                 Ok(files) if files.is_empty() => {}
                 Ok(files) => scan.stale.push(StaleProcess {
@@ -323,12 +470,14 @@ mod macos {
 
     fn pids() -> io::Result<Vec<libc::pid_t>> {
         // Ask how many processes there are, then leave room for more.
+        // SAFETY: A null buffer asks only for the count.
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
         let mut pids: Vec<libc::pid_t> = vec![0; count as usize + 64];
-        let size = (pids.len() * mem::size_of::<libc::pid_t>()) as libc::c_int;
+        let size = mem::size_of_val(pids.as_slice()) as libc::c_int;
+        // SAFETY: `pids` is writable for `size` bytes.
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
         if count < 0 {
             return Err(io::Error::last_os_error());
@@ -341,8 +490,12 @@ mod macos {
 
     fn name(pid: libc::pid_t) -> String {
         let mut buffer = [0u8; 256];
+        // SAFETY: `buffer` is writable for its length.
         let len = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-        String::from_utf8_lossy(&buffer[..len.max(0) as usize]).into_owned()
+        match len {
+            ..=0 => "?".into(),
+            len => String::from_utf8_lossy(&buffer[..len as usize]).into_owned(),
+        }
     }
 
     /// Walk the file-backed memory regions of the given process, returning
@@ -352,41 +505,53 @@ mod macos {
         let mut files = Vec::new();
         let mut address: u64 = 0;
         loop {
-            let mut info: mem::MaybeUninit<ProcRegionWithPathInfo> = mem::MaybeUninit::zeroed();
-            let size = mem::size_of::<ProcRegionWithPathInfo>() as libc::c_int;
-            let len = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    PROC_PIDREGIONPATHINFO2,
-                    address,
-                    info.as_mut_ptr().cast(),
-                    size,
-                )
-            };
-            if len != size {
-                let err = io::Error::last_os_error();
-                if address == 0 && len <= 0 {
-                    return Err(err); // Could not inspect the process at all.
+            let info = match pidinfo::<ProcRegionWithPathInfo>(pid, address) {
+                Ok(info) => info,
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EPERM | libc::ESRCH)) => {
+                    return Err(err);
                 }
-                break; // No more regions.
-            }
-            let info = unsafe { info.assume_init() };
-            address = info.prp_prinfo.pri_address + info.prp_prinfo.pri_size;
-            if info.prp_prinfo.pri_protection & VM_PROT_EXECUTE == 0 {
+                // There are no more file-backed regions. The kernel also fails
+                // this way if it cannot get the vnode for the next region, but
+                // a mapping holds a reference to its vnode so that should only
+                // happen if, say, the volume is being forcibly unmounted. It's
+                // not worth handling: skipping a region at a time to get past
+                // the bad one makes the walk quadratic, because the kernel
+                // scans forward for the next file-backed region on each call.
+                Err(_) => break,
+            };
+            let region = &info.prp_prinfo;
+            address = region.pri_address + region.pri_size;
+            if region.pri_protection & VM_PROT_EXECUTE == 0 {
                 continue;
             }
-            let path = unsafe { ffi::CStr::from_ptr(info.vip_path.as_ptr()) };
-            let path = path::PathBuf::from(&*path.to_string_lossy());
+            let path: Vec<u8> = info
+                .prp_vip
+                .vip_path
+                .as_flattened()
+                .iter()
+                .map(|&c| c as u8)
+                .take_while(|&b| b != 0)
+                .collect();
+            if path.is_empty() {
+                continue;
+            }
+            let path = path::PathBuf::from(ffi::OsStr::from_bytes(&path));
             if IGNORE.iter().any(|prefix| path.starts_with(prefix)) {
                 continue;
             }
+            // The kernel zeroes `vi_stat` if it cannot stat the vnode; then we
+            // can rely only on what's at `path` now.
+            let stat = &info.prp_vip.vip_vi.vi_stat;
+            let have_stat = stat.vst_dev != 0 || stat.vst_ino != 0;
             // The file is stale if it has been unlinked, or if its path now
-            // refers to a different file.
-            let stale = info.vi_stat.vst_nlink == 0
-                || match path.metadata() {
+            // refers to a different file, or to nothing.
+            let stale = (have_stat && stat.vst_nlink == 0)
+                || match fs::metadata(&path) {
+                    // `dev_t` is `i32`, so compare as `u32` to avoid sign
+                    // extension.
                     Ok(meta) => {
-                        meta.dev() != info.vi_stat.vst_dev as u64
-                            || meta.ino() != info.vi_stat.vst_ino
+                        have_stat
+                            && (meta.dev() as u32 != stat.vst_dev || meta.ino() != stat.vst_ino)
                     }
                     Err(err) => err.kind() == io::ErrorKind::NotFound,
                 };

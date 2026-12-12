@@ -44,21 +44,22 @@ enum Commands {
     /// After an upgrade, processes may still be running old executables or
     /// shared libraries that have since been deleted or replaced. Those
     /// processes need to be restarted to pick up the new code. Prints one line
-    /// per process: its PID, command, and, on Linux, its systemd unit.
+    /// per process: its PID, command, on Linux its systemd unit, and the first
+    /// stale file.
     ///
     /// Works on Linux and macOS. Run as root to see all processes. On Linux,
-    /// processes in other mount namespaces, e.g. in containers, are ignored by
-    /// default.
+    /// processes with a different root directory, e.g. in containers, are
+    /// ignored by default.
     StaleProcesses {
-        /// Also show the stale files for each process
+        /// Show all stale files for each process
         #[arg(short, long)]
         verbose: bool,
         /// Emit JSON, one object per line
         #[arg(long)]
         json: bool,
-        /// Include processes in other mount namespaces (Linux only)
+        /// Include processes in containers (Linux only)
         #[arg(long)]
-        all_namespaces: bool,
+        containers: bool,
     },
 }
 
@@ -126,30 +127,16 @@ fn main() -> Result<()> {
         Commands::StaleProcesses {
             verbose,
             json,
-            all_namespaces,
+            containers,
         } => {
-            let scan = stale::scan(all_namespaces)?;
-            let mut stdout = io::stdout().lock();
-            for process in &scan.stale {
-                if json {
-                    serde_json::to_writer(&mut stdout, &process.to_json())?;
-                    writeln!(stdout)?;
-                } else {
-                    write!(stdout, "{} {}", process.pid, process.command)?;
-                    if let Some(unit) = &process.unit {
-                        write!(stdout, " ({unit})")?;
-                    }
-                    writeln!(stdout)?;
-                    if verbose {
-                        for file in &process.files {
-                            writeln!(stdout, "    {}", file.display())?;
-                        }
-                    }
-                }
+            let scan = stale::scan(containers)?;
+            match scan.write(&mut io::stdout().lock(), verbose, json) {
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+                result => result?,
             }
             if scan.inaccessible > 0 {
                 eprintln!(
-                    "Warning: could not inspect {} process(es); run as root to see all.",
+                    "Warning: could not inspect {} process(es) for lack of permission.",
                     scan.inaccessible
                 );
             }
