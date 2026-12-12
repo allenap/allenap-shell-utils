@@ -6,8 +6,10 @@ use std::{
     path, process,
 };
 
-use anyhow::{anyhow, Context as _, Result};
-use clap::{command, Parser, Subcommand};
+use anyhow::{Context as _, Result, anyhow};
+use clap::{Parser, Subcommand};
+
+mod stale;
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +38,28 @@ enum Commands {
     Watch {
         /// The files or directories to watch
         paths: Vec<path::PathBuf>,
+    },
+    /// Find processes running code that has been replaced on disk
+    ///
+    /// After an upgrade, processes may still be running old executables or
+    /// shared libraries that have since been deleted or replaced. Those
+    /// processes need to be restarted to pick up the new code. Prints one line
+    /// per process: its PID, command, on Linux its systemd unit, and the first
+    /// stale file.
+    ///
+    /// Works on Linux and macOS. Run as root to see all processes. On Linux,
+    /// processes with a different root directory, e.g. in containers, are
+    /// ignored by default.
+    StaleProcesses {
+        /// Show all stale files for each process
+        #[arg(short, long)]
+        verbose: bool,
+        /// Emit JSON, one object per line
+        #[arg(long)]
+        json: bool,
+        /// Include processes in containers (Linux only)
+        #[arg(long)]
+        containers: bool,
     },
 }
 
@@ -99,6 +123,24 @@ fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::StaleProcesses {
+            verbose,
+            json,
+            containers,
+        } => {
+            let scan = stale::scan(containers)?;
+            match scan.write(&mut io::stdout().lock(), verbose, json) {
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+                result => result?,
+            }
+            if scan.inaccessible > 0 {
+                eprintln!(
+                    "Warning: could not inspect {} process(es) for lack of permission.",
+                    scan.inaccessible
+                );
+            }
+            0
         }
     })
 }
