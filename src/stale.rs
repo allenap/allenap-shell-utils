@@ -166,6 +166,15 @@ mod linux {
             let proc = path::PathBuf::from(format!("/proc/{pid}"));
             let proc_root = proc.join("root");
             let result = (|| -> io::Result<Option<StaleProcess>> {
+                // Note the start time, to tell if the PID is reused while we
+                // look at it. Skip kernel threads: they map no files, and they
+                // would be counted as inaccessible when not run as root.
+                let Some((start, kernel_thread)) = parse_stat(&fs::read(proc.join("stat"))?) else {
+                    return Ok(None);
+                };
+                if kernel_thread {
+                    return Ok(None);
+                }
                 if !containers {
                     let meta = fs::metadata(&proc_root)?;
                     if (meta.dev(), meta.ino()) != root {
@@ -173,10 +182,15 @@ mod linux {
                     }
                 }
                 let maps = fs::read(proc.join("maps"))?;
-                // Paths in `maps` are relative to the process's root.
+                // The kernel writes paths in `maps` relative to the reader's
+                // root, i.e. ours, but for a process in another mount namespace
+                // – a container, say – they make sense only from its root, so
+                // look in both places.
                 let exists = |path: &path::Path, inode: u64| {
-                    let path = proc_root.join(path.strip_prefix("/").unwrap_or(path));
-                    fs::metadata(path).is_ok_and(|meta| meta.ino() == inode)
+                    let in_root = proc_root.join(path.strip_prefix("/").unwrap_or(path));
+                    [path, &in_root]
+                        .iter()
+                        .any(|path| fs::metadata(path).is_ok_and(|meta| meta.ino() == inode))
                 };
                 let files = stale_files(&maps, exists);
                 if files.is_empty() {
@@ -190,6 +204,13 @@ mod linux {
                 let unit = fs::read_to_string(proc.join("cgroup"))
                     .ok()
                     .and_then(|cgroup| unit(&cgroup));
+                // If the process has gone, or its PID has been reused, then the
+                // name and unit may belong to some other process. In any case,
+                // there's nothing stale left to report.
+                let now = fs::read(proc.join("stat")).ok();
+                if now.as_deref().and_then(parse_stat).map(|(start, _)| start) != Some(start) {
+                    return Ok(None);
+                }
                 Ok(Some(StaleProcess {
                     pid,
                     command,
@@ -242,7 +263,9 @@ mod linux {
         files
     }
 
-    /// The kernel escapes newlines in `maps` pathnames as `\012`.
+    /// The kernel escapes newlines in `maps` pathnames as `\012`. It does not
+    /// escape backslashes, so a name containing a literal `\012` is ambiguous;
+    /// it's taken to be a newline.
     fn unescape(pathname: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(pathname.len());
         let mut rest = pathname;
@@ -256,6 +279,23 @@ mod linux {
             }
         }
         out
+    }
+
+    /// Parse the start time, and whether it's a kernel thread, from the
+    /// contents of `/proc/PID/stat`. The command, field 2, is in parentheses
+    /// and may contain anything, including spaces and parentheses, so fields
+    /// are counted from after the last closing parenthesis.
+    fn parse_stat(stat: &[u8]) -> Option<(u64, bool)> {
+        const PF_KTHREAD: u32 = 0x00200000;
+        let close = stat.iter().rposition(|&b| b == b')')?;
+        let fields: Vec<&str> = std::str::from_utf8(&stat[close + 1..])
+            .ok()?
+            .split_ascii_whitespace()
+            .collect();
+        // Fields from 3 onwards: `flags` is field 9, `starttime` field 22.
+        let flags: u32 = fields.get(9 - 3)?.parse().ok()?;
+        let start: u64 = fields.get(22 - 3)?.parse().ok()?;
+        Some((start, flags & PF_KTHREAD != 0))
     }
 
     /// Find the systemd unit from the contents of `/proc/PID/cgroup`, in the
@@ -320,6 +360,15 @@ mod linux {
                 stale_files(maps, |_, _| false),
                 vec![path::PathBuf::from(ffi::OsStr::from_bytes(b"/opt/d\xff"))]
             );
+        }
+
+        #[test]
+        fn parse_stat_finds_start_time_and_kernel_threads() {
+            let user = b"1234 (my (odd) prog) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 98765 1000 100";
+            assert_eq!(parse_stat(user), Some((98765, false)));
+            let kernel = b"2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 3 0 0";
+            assert_eq!(parse_stat(kernel), Some((3, true)));
+            assert_eq!(parse_stat(b"1 (init) S 0"), None);
         }
 
         #[test]
@@ -471,15 +520,16 @@ mod macos {
     fn pids() -> io::Result<Vec<libc::pid_t>> {
         // Ask how many processes there are, then leave room for more.
         // SAFETY: A null buffer asks only for the count.
+        // It returns 0, not -1, on failure; there's always at least `launchd`.
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if count < 0 {
+        if count <= 0 {
             return Err(io::Error::last_os_error());
         }
         let mut pids: Vec<libc::pid_t> = vec![0; count as usize + 64];
         let size = mem::size_of_val(pids.as_slice()) as libc::c_int;
         // SAFETY: `pids` is writable for `size` bytes.
         let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-        if count < 0 {
+        if count <= 0 {
             return Err(io::Error::last_os_error());
         }
         pids.truncate(count as usize);
@@ -532,17 +582,26 @@ mod macos {
                 .map(|&c| c as u8)
                 .take_while(|&b| b != 0)
                 .collect();
+            // The kernel zeroes `vi_stat` if it cannot stat the vnode; then we
+            // can rely only on what's at `path` now.
+            let stat = &info.prp_vip.vip_vi.vi_stat;
+            let have_stat = stat.vst_dev != 0 || stat.vst_ino != 0;
             if path.is_empty() {
+                // The kernel may be unable to find a path for an unlinked file,
+                // but it's still stale. Report it, even though we cannot tell
+                // whether it was somewhere that should be ignored.
+                if have_stat && stat.vst_nlink == 0 {
+                    files.push(path::PathBuf::from(format!(
+                        "(deleted file; device {}, inode {})",
+                        stat.vst_dev, stat.vst_ino
+                    )));
+                }
                 continue;
             }
             let path = path::PathBuf::from(ffi::OsStr::from_bytes(&path));
             if IGNORE.iter().any(|prefix| path.starts_with(prefix)) {
                 continue;
             }
-            // The kernel zeroes `vi_stat` if it cannot stat the vnode; then we
-            // can rely only on what's at `path` now.
-            let stat = &info.prp_vip.vip_vi.vi_stat;
-            let have_stat = stat.vst_dev != 0 || stat.vst_ino != 0;
             // The file is stale if it has been unlinked, or if its path now
             // refers to a different file, or to nothing.
             let stale = (have_stat && stat.vst_nlink == 0)
